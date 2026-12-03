@@ -15,7 +15,7 @@
   body{margin:0;font-family:'Sarabun',sans-serif;background:var(--bg);color:var(--text)}
   header{background:var(--primary);color:#fff;padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
   header h1{margin:0;font-size:1.5rem}
-  nav{display:flex;gap:8px;flex-wrap:wrap}
+  nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   button{font-family:inherit;font-size:1rem;border:0;border-radius:10px;padding:8px 14px;cursor:pointer;background:#e3eef8;color:var(--text)}
   button:hover{filter:brightness(.95)}
   button.primary{background:var(--primary-dark);color:#fff}
@@ -33,7 +33,8 @@
   .seg input{display:none}
   #preview{display:block;width:160px;height:160px;object-fit:cover;border-radius:10px;margin-top:8px;border:2px solid #c7dbec}
   .msg{color:var(--bad);min-height:1.2em}
-  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#bbb;vertical-align:middle}
+  .status-badge{font-size:.85rem;background:rgba(255,255,255,.2);padding:4px 10px;border-radius:20px;display:flex;align-items:center;gap:6px}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#bbb}
   .dot.on{background:var(--ok)}
 
   /* ---------- หน้าเกม ---------- */
@@ -61,8 +62,6 @@
   tr:nth-child(2) td:first-child::before{content:"🥈 "}
   tr:nth-child(3) td:first-child::before{content:"🥉 "}
   .win{font-size:1.4rem;color:var(--ok);font-weight:700}
-  dialog{border:0;border-radius:16px;padding:22px;width:min(92vw,520px)}
-  dialog::backdrop{background:rgba(0,0,0,.35)}
   .small{font-size:.9rem;color:var(--muted)}
   .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
 </style>
@@ -72,9 +71,9 @@
 <header>
   <h1>🧩 เกมต่อจิ๊กซอว์</h1>
   <nav>
+    <span class="status-badge"><span id="dbStatus" class="dot"></span> <span id="dbText">กำลังตรวจสอบ...</span></span>
     <button data-go="setup">เล่นใหม่</button>
     <button data-go="board">🏆 ตารางคะแนน</button>
-    <button id="btnDb">⚙️ ฐานข้อมูล <span id="dbStatus" class="dot"></span></button>
   </nav>
 </header>
 
@@ -203,22 +202,6 @@
   </section>
 </main>
 
-<!-- ========== กล่องตั้งค่า Turso ========== -->
-<dialog id="dlgDb">
-  <h2>⚙️ เชื่อมต่อฐานข้อมูล Turso</h2>
-  <label class="t">Database URL</label>
-  <input id="dbUrl" placeholder="libsql://ชื่อฐานข้อมูล-ชื่อผู้ใช้.turso.io">
-  <label class="t">Auth Token</label>
-  <input id="dbToken" placeholder="eyJhbGciOi...">
-  <p class="small">ถ้ายังไม่ได้ตั้งค่า เกมจะบันทึกผลไว้ในเบราว์เซอร์เครื่องนี้แทน (โหมด 2 เครื่องต้องใช้ Turso)</p>
-  <p class="msg" id="dbMsg"></p>
-  <div class="btns">
-    <button class="primary" id="btnDbSave">ทดสอบและบันทึก</button>
-    <button id="btnDbClear">ล้างการตั้งค่า</button>
-    <button id="btnDbClose">ปิด</button>
-  </div>
-</dialog>
-
 <script>
 /* =====================================================================
    ส่วนที่ 1 : ตัวช่วยทั่วไป
@@ -228,13 +211,11 @@ const pad = n => String(n).padStart(2, '0');
 const esc = s => String(s ?? '').replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-// แปลงมิลลิวินาทีเป็น "นาที:วินาที.ทศนิยม"
 function fmt(ms){
   const m = Math.floor(ms / 60000), s = Math.floor(ms / 1000) % 60, d = Math.floor(ms / 100) % 10;
   return `${pad(m)}:${pad(s)}.${d}`;
 }
 
-// สลับลำดับแบบสุ่ม (Fisher–Yates) โดยไม่ให้ออกมาเรียงถูกอยู่แล้ว
 function shuffle(total){
   const a = [...Array(total).keys()];
   do {
@@ -246,103 +227,53 @@ function shuffle(total){
   return a;
 }
 
-// สลับหน้าจอ
 function show(name){
   document.querySelectorAll('.screen').forEach(s => s.hidden = (s.id !== 'scr-' + name));
 }
 
 /* =====================================================================
-   ส่วนที่ 2 : เชื่อมต่อฐานข้อมูล Turso ผ่าน HTTP API (/v2/pipeline)
+   ส่วนที่ 2 : เชื่อมต่อ Backend API (ซ่อน Turso Token ไว้ฝั่ง Server)
    ===================================================================== */
-const DB = {
-  url:   localStorage.getItem('turso_url')   || '',
-  token: localStorage.getItem('turso_token') || '',
-  get ready(){ return !!(this.url && this.token); }
-};
+let serverOnline = false;
 
-function toArg(v){
-  if (v === null || v === undefined) return { type: 'null' };
-  if (typeof v === 'number')
-    return Number.isInteger(v) ? { type: 'integer', value: String(v) } : { type: 'float', value: v };
-  return { type: 'text', value: String(v) };
-}
-
-// ฟังก์ชันหลักสำหรับรันคำสั่ง SQL  —  ใช้ ? แทนค่าที่ส่งเข้ามาเสมอ (กัน SQL Injection)
-async function sql(query, params = []){
-  const url = DB.url.replace(/^libsql:\/\//, 'https://').replace(/\/$/, '') + '/v2/pipeline';
-  const res = await fetch(url, {
+async function api(action, payload = {}){
+  const res = await fetch('/api', {
     method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + DB.token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ requests: [
-      { type: 'execute', stmt: { sql: query, args: params.map(toArg) } },
-      { type: 'close' }
-    ]})
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, payload })
   });
-  if (!res.ok) throw new Error('Turso ตอบกลับ HTTP ' + res.status);
   const data = await res.json();
-  const r = data.results[0];
-  if (r.type === 'error') throw new Error(r.error.message);
-
-  const { cols, rows, affected_row_count } = r.response.result;
-  const out = rows.map(row => {
-    const obj = {};
-    row.forEach((cell, i) => {
-      obj[cols[i].name] = cell.type === 'null' ? null
-                        : cell.type === 'integer' ? Number(cell.value)
-                        : cell.value;
-    });
-    return obj;
-  });
-  out.affected = affected_row_count;
-  return out;
+  if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
 }
 
-// สร้างตารางถ้ายังไม่มี (ดูคำอธิบายแต่ละคอลัมน์ใน schema.sql)
-async function initTables(){
-  await sql(`CREATE TABLE IF NOT EXISTS results (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      player_name TEXT    NOT NULL,
-      pieces      INTEGER NOT NULL,
-      time_ms     INTEGER NOT NULL,
-      moves       INTEGER NOT NULL,
-      mode        TEXT    NOT NULL,
-      room_code   TEXT,
-      created_at  TEXT    NOT NULL)`);
-  await sql(`CREATE TABLE IF NOT EXISTS rooms (
-      code           TEXT PRIMARY KEY,
-      pieces         INTEGER NOT NULL,
-      image          TEXT    NOT NULL,
-      order_json     TEXT    NOT NULL,
-      host_name      TEXT    NOT NULL,
-      guest_name     TEXT,
-      status         TEXT    NOT NULL DEFAULT 'waiting',
-      started_at     INTEGER,
-      host_progress  INTEGER DEFAULT 0,
-      guest_progress INTEGER DEFAULT 0,
-      host_time      INTEGER,
-      guest_time     INTEGER,
-      created_at     INTEGER NOT NULL)`);
-}
-
-function updateDbStatus(){
-  $('dbStatus').classList.toggle('on', DB.ready);
-  $('btnDb').title = DB.ready ? 'เชื่อมต่อ Turso แล้ว' : 'ยังไม่ได้เชื่อมต่อ (บันทึกในเครื่อง)';
+async function checkServer(){
+  try {
+    await api('ping');
+    serverOnline = true;
+    $('dbStatus').classList.add('on');
+    $('dbText').textContent = 'ออนไลน์พร้อมเล่น';
+  } catch (e){
+    serverOnline = false;
+    $('dbStatus').classList.remove('on');
+    $('dbText').textContent = 'ออฟไลน์ (เก็บผลในเครื่อง)';
+    console.warn('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้:', e.message);
+  }
+  refreshSetupForm();
 }
 
 /* =====================================================================
    ส่วนที่ 3 : บันทึกผล / อ่านตารางคะแนน
    ===================================================================== */
 async function saveResult(r){
-  const row = { ...r, created_at: new Date().toISOString() };
-  if (DB.ready){
+  if (serverOnline){
     try {
-      await sql(`INSERT INTO results (player_name, pieces, time_ms, moves, mode, room_code, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [row.player_name, row.pieces, row.time_ms, row.moves, row.mode, row.room_code ?? null, row.created_at]);
+      await api('saveResult', r);
       return;
-    } catch (e){ console.error('บันทึกลง Turso ไม่สำเร็จ', e); }
+    } catch (e){ console.error('บันทึกผลไม่สำเร็จ', e); }
   }
-  // สำรอง: เก็บในเบราว์เซอร์
+  // สำรอง: เก็บในเบราว์เซอร์กรณีออฟไลน์
+  const row = { ...r, created_at: new Date().toISOString() };
   const list = JSON.parse(localStorage.getItem('local_results') || '[]');
   list.push(row);
   localStorage.setItem('local_results', JSON.stringify(list));
@@ -353,17 +284,15 @@ async function loadBoard(){
   let rows;
   $('boardBody').innerHTML = '<tr><td colspan="7">กำลังโหลด...</td></tr>';
   try {
-    if (DB.ready){
-      rows = await sql(
-        `SELECT player_name, pieces, time_ms, moves, mode, created_at
-           FROM results ${p ? 'WHERE pieces = ?' : ''}
-          ORDER BY time_ms ASC LIMIT 20`, p ? [Number(p)] : []);
-      $('boardSrc').textContent = 'ข้อมูลจาก Turso';
+    if (serverOnline){
+      const res = await api('getBoard', { pieces: p });
+      rows = res.rows;
+      $('boardSrc').textContent = 'ข้อมูลจากเซิร์ฟเวอร์ออนไลน์';
     } else {
       rows = JSON.parse(localStorage.getItem('local_results') || '[]')
         .filter(r => !p || r.pieces == p)
         .sort((a, b) => a.time_ms - b.time_ms).slice(0, 20);
-      $('boardSrc').textContent = 'ข้อมูลในเครื่องนี้ (ยังไม่ได้เชื่อม Turso)';
+      $('boardSrc').textContent = 'ข้อมูลในเครื่องนี้ (โหมดออฟไลน์)';
     }
   } catch (e){
     $('boardBody').innerHTML = `<tr><td colspan="7">โหลดไม่สำเร็จ: ${esc(e.message)}</td></tr>`;
@@ -378,7 +307,7 @@ async function loadBoard(){
 }
 
 /* =====================================================================
-   ส่วนที่ 4 : จัดการรูปภาพ (ครอปเป็นสี่เหลี่ยมจัตุรัสและย่อขนาด)
+   ส่วนที่ 4 : จัดการรูปภาพ
    ===================================================================== */
 const IMG_SIZE = 500;
 
@@ -387,7 +316,7 @@ function cropToSquare(img){
   c.width = c.height = IMG_SIZE;
   const s = Math.min(img.width, img.height);
   c.getContext('2d').drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, IMG_SIZE, IMG_SIZE);
-  return c.toDataURL('image/jpeg', 0.8);   // ข้อความ base64 ขนาดเล็ก ส่งเข้าฐานข้อมูลได้
+  return c.toDataURL('image/jpeg', 0.8);
 }
 
 function loadImageFile(file){
@@ -403,7 +332,6 @@ function loadImageFile(file){
   });
 }
 
-// รูปตั้งต้น (วาดด้วยโค้ด) กรณีไม่ได้แนบรูป
 function defaultImage(){
   const c = document.createElement('canvas');
   c.width = c.height = IMG_SIZE;
@@ -425,8 +353,7 @@ function defaultImage(){
 }
 
 /* =====================================================================
-   ส่วนที่ 5 : ตัวเกมจิ๊กซอว์ (คลิกสองชิ้นเพื่อสลับตำแหน่ง)
-   order[ตำแหน่ง] = หมายเลขชิ้น   → ต่อเสร็จเมื่อ order[i] === i ทุกช่อง
+   ส่วนที่ 5 : ตัวเกมจิ๊กซอว์
    ===================================================================== */
 class Puzzle {
   constructor(el, img, n, order, callbacks){
@@ -455,10 +382,10 @@ class Puzzle {
   paintAll(){ this.tiles.forEach((_, p) => this.paint(p)); }
   click(pos){
     if (!this.enabled) return;
-    if (this.sel < 0){ this.sel = pos; this.paint(pos); return; }   // เลือกชิ้นแรก
+    if (this.sel < 0){ this.sel = pos; this.paint(pos); return; }
     const a = this.sel; this.sel = -1;
     if (a !== pos){
-      [this.order[a], this.order[pos]] = [this.order[pos], this.order[a]];  // สลับ
+      [this.order[a], this.order[pos]] = [this.order[pos], this.order[a]];
       this.moves++;
     }
     this.paint(a); this.paint(pos);
@@ -490,7 +417,6 @@ const timer = {
   }
 };
 
-// นับถอยหลังจนถึงเวลา untilMs (epoch ms)
 function countdown(untilMs){
   return new Promise(resolve => {
     const ov = $('countdown'); ov.hidden = false;
@@ -557,7 +483,7 @@ function startSolo(name){
   });
 }
 
-/* ---------- โหมด 2 : ผลัดกันเล่นบนเครื่องเดียว (ใช้ภาพสลับชุดเดียวกัน) ---------- */
+/* ---------- โหมด 2 : ผลัดกันเล่นบนเครื่องเดียว ---------- */
 function startTurn(names){
   $('oppBox').hidden = true;
   const order = shuffle(state.n ** 2);
@@ -596,19 +522,23 @@ function showResult(title, html){
   show('result');
 }
 
-/* ---------- โหมด 3 : แข่งพร้อมกัน 2 เครื่องผ่าน Turso ---------- */
+/* ---------- โหมด 3 : แข่งพร้อมกัน 2 เครื่องผ่าน API ---------- */
 async function hostRoom(name){
   const order = shuffle(state.n ** 2);
   let code;
   for (let i = 0; ; i++){
     code = String(Math.floor(1000 + Math.random() * 9000));
     try {
-      await sql(`INSERT INTO rooms (code, pieces, image, order_json, host_name, status, created_at)
-                 VALUES (?, ?, ?, ?, ?, 'waiting', ?)`,
-        [code, state.n ** 2, state.image, JSON.stringify(order), name, Date.now()]);
+      await api('createRoom', {
+        code,
+        pieces: state.n ** 2,
+        image: state.image,
+        order_json: JSON.stringify(order),
+        host_name: name
+      });
       break;
     } catch (e){
-      if (i >= 4 || !/UNIQUE|constraint/i.test(e.message)) throw e;   // รหัสซ้ำ → สุ่มใหม่
+      if (i >= 4 || !/UNIQUE|constraint/i.test(e.message)) throw e;
     }
   }
   state.room = { code, order, role: 'host', me: name, opp: null };
@@ -617,29 +547,23 @@ async function hostRoom(name){
   $('btnHostStart').hidden = true;
   show('lobby');
   poll(async () => {
-    const [r] = await sql('SELECT guest_name FROM rooms WHERE code = ?', [code]);
-    if (r?.guest_name){
-      state.room.opp = r.guest_name;
-      $('lobbyInfo').textContent = `✅ ${r.guest_name} เข้าห้องแล้ว พร้อมแข่ง!`;
+    const res = await api('getGuest', { code });
+    if (res.guest_name){
+      state.room.opp = res.guest_name;
+      $('lobbyInfo').textContent = `✅ ${res.guest_name} เข้าห้องแล้ว พร้อมแข่ง!`;
       $('btnHostStart').hidden = false;
     }
   });
 }
 
 async function hostStart(){
-  const startedAt = Date.now() + 4000;    // ให้เวลาอีกฝั่งเห็นสถานะก่อนเริ่มจริง
-  await sql(`UPDATE rooms SET status = 'playing', started_at = ? WHERE code = ?`, [startedAt, state.room.code]);
+  const startedAt = Date.now() + 4000;
+  await api('startRoom', { code: state.room.code, started_at: startedAt });
   beginOnline(startedAt);
 }
 
 async function joinRoom(name, code){
-  const [r] = await sql(`SELECT pieces, image, order_json, host_name, guest_name, status
-                           FROM rooms WHERE code = ?`, [code]);
-  if (!r) throw new Error('ไม่พบห้องรหัสนี้');
-  if (r.guest_name || r.status !== 'waiting') throw new Error('ห้องนี้เต็มหรือเริ่มแข่งไปแล้ว');
-  const upd = await sql('UPDATE rooms SET guest_name = ? WHERE code = ? AND guest_name IS NULL', [name, code]);
-  if (!upd.affected) throw new Error('มีคนเข้าห้องนี้ไปก่อนแล้ว');
-
+  const { room: r } = await api('joinRoom', { code, guest_name: name });
   state.n = Math.sqrt(r.pieces);
   state.image = r.image;
   state.room = { code, order: JSON.parse(r.order_json), role: 'guest', me: name, opp: r.host_name };
@@ -648,12 +572,11 @@ async function joinRoom(name, code){
   $('btnHostStart').hidden = true;
   show('lobby');
   poll(async () => {
-    const [s] = await sql('SELECT status, started_at FROM rooms WHERE code = ?', [code]);
-    if (s?.status === 'playing') beginOnline(s.started_at);
+    const s = await api('getRoomStatus', { code });
+    if (s.status === 'playing') beginOnline(s.started_at);
   });
 }
 
-// ส่งความคืบหน้าแบบไม่ยิงคำขอซ้อนกัน (ส่งค่าล่าสุดเสมอ)
 function makeSender(fn){
   let busy = false, next = null;
   const send = async v => {
@@ -669,7 +592,7 @@ function makeSender(fn){
 function beginOnline(startedAt){
   stopPoll();
   const R = state.room;
-  const me = R.role, opp = me === 'host' ? 'guest' : 'host';   // ใช้ได้แค่ 2 ค่านี้เท่านั้น
+  const me = R.role, opp = me === 'host' ? 'guest' : 'host';
   R.myTime = null; R.oppTime = null;
   $('oppBox').hidden = false;
   $('oppName').textContent = R.opp;
@@ -677,12 +600,11 @@ function beginOnline(startedAt){
   $('oppText').textContent = '0%';
 
   const sendProgress = makeSender(p =>
-    sql(`UPDATE rooms SET ${me}_progress = ? WHERE code = ?`, [p, R.code]));
+    api('updateProgress', { role: me, code: R.code, progress: p }));
   state.onMove = p => sendProgress(p.progress());
 
-  // อ่านสถานะคู่แข่งทุก 1.5 วินาที
   poll(async () => {
-    const [r] = await sql(`SELECT ${opp}_progress AS p, ${opp}_time AS t FROM rooms WHERE code = ?`, [R.code]);
+    const { data: r } = await api('getOppStatus', { oppRole: opp, code: R.code });
     if (!r) return;
     $('oppBar').style.width = (r.p || 0) + '%';
     if (r.t !== null){
@@ -695,7 +617,7 @@ function beginOnline(startedAt){
 
   playRound(R.me, R.order, startedAt, async r => {
     R.myTime = r.time_ms; R.myMoves = r.moves;
-    await sql(`UPDATE rooms SET ${me}_time = ?, ${me}_progress = 100 WHERE code = ?`, [r.time_ms, R.code]);
+    await api('finishRoom', { role: me, code: R.code, time_ms: r.time_ms });
     await saveResult({ player_name: R.me, pieces: state.n ** 2, ...r, mode: 'online', room_code: R.code });
     if (R.oppTime !== null) finishOnline(); else renderOnlineWaiting();
   });
@@ -731,7 +653,7 @@ function refreshSetupForm(){
   $('name2Box').hidden = state.mode !== 'turn';
   $('codeBox').hidden = !(online && role === 'guest');
   $('puzzleOpts').hidden = online && role === 'guest';
-  $('setupMsg').textContent = online && !DB.ready ? 'โหมดนี้ต้องเชื่อมต่อ Turso ก่อน (กดปุ่ม ⚙️ ฐานข้อมูล)' : '';
+  $('setupMsg').textContent = online && !serverOnline ? 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ออนไลน์ได้ในขณะนี้' : '';
 }
 document.querySelectorAll('input[name=mode], input[name=role]').forEach(el => el.onchange = refreshSetupForm);
 
@@ -757,7 +679,7 @@ $('btnStart').onclick = async () => {
       if (!name2) { msg.textContent = 'กรุณากรอกชื่อผู้เล่นคนที่ 2'; return; }
       startTurn([name1, name2]);
     } else {
-      if (!DB.ready) { msg.textContent = 'โหมดนี้ต้องเชื่อมต่อ Turso ก่อน'; return; }
+      if (!serverOnline) { msg.textContent = 'โหมดออนไลน์ไม่พร้อมใช้งาน'; return; }
       const role = document.querySelector('input[name=role]:checked').value;
       $('btnStart').disabled = true;
       if (role === 'host') await hostRoom(name1);
@@ -785,7 +707,7 @@ $('btnGiveUp').onclick = async () => {
     R.myTime = -1;
     if (timer.id) timer.stop();
     state.puzzle.enabled = false;
-    await sql(`UPDATE rooms SET ${R.role}_time = -1 WHERE code = ?`, [R.code]).catch(console.error);
+    await api('finishRoom', { role: R.role, code: R.code, time_ms: -1 }).catch(console.error);
     if (R.oppTime !== null) finishOnline(); else renderOnlineWaiting();
   } else {
     leaveGame(); show('setup');
@@ -799,36 +721,9 @@ document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => {
 });
 $('boardPieces').onchange = loadBoard;
 
-// ----- กล่องตั้งค่าฐานข้อมูล -----
-$('btnDb').onclick = () => {
-  $('dbUrl').value = DB.url; $('dbToken').value = DB.token; $('dbMsg').textContent = '';
-  $('dlgDb').showModal();
-};
-$('btnDbClose').onclick = () => $('dlgDb').close();
-$('btnDbClear').onclick = () => {
-  DB.url = DB.token = '';
-  localStorage.removeItem('turso_url'); localStorage.removeItem('turso_token');
-  updateDbStatus(); refreshSetupForm(); $('dlgDb').close();
-};
-$('btnDbSave').onclick = async () => {
-  DB.url = $('dbUrl').value.trim(); DB.token = $('dbToken').value.trim();
-  $('dbMsg').style.color = 'var(--muted)'; $('dbMsg').textContent = 'กำลังทดสอบการเชื่อมต่อ...';
-  try {
-    await initTables();
-    localStorage.setItem('turso_url', DB.url); localStorage.setItem('turso_token', DB.token);
-    $('dbMsg').style.color = 'var(--ok)'; $('dbMsg').textContent = '✅ เชื่อมต่อสำเร็จและสร้างตารางเรียบร้อย';
-  } catch (e){
-    DB.url = localStorage.getItem('turso_url') || ''; DB.token = localStorage.getItem('turso_token') || '';
-    $('dbMsg').style.color = 'var(--bad)'; $('dbMsg').textContent = '❌ เชื่อมต่อไม่ได้: ' + e.message;
-  }
-  updateDbStatus(); refreshSetupForm();
-};
-
 // ----- เริ่มต้นโปรแกรม -----
 $('preview').src = defaultImage();
-updateDbStatus();
-refreshSetupForm();
-if (DB.ready) initTables().catch(e => console.warn('เชื่อม Turso ไม่ได้:', e.message));
+checkServer();
 </script>
 </body>
 </html>
